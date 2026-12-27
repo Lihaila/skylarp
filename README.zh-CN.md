@@ -60,7 +60,17 @@
 
 ## 快速开始
 
-### 1. 部署服务端
+### 1. 一行命令安装服务端（推荐，小白友好）
+
+支持任意 Ubuntu / Debian / CentOS / Rocky / 甲骨文云 Linux VPS（自动识别 `amd64` / `arm64`）。自动开启 BBR 与 16 MB UDP 缓冲区、放行 UDP `55100–55107`、安装并启动 `skylarp-server` 系统服务，最后直接打印可导入 Skylark 的 `skylarp://` 链接：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lihaila/skylarp/main/scripts/install.sh | sudo bash
+```
+
+> 更喜欢图形化界面？直接使用免费的 [**Skylark Manager**](https://github.com/Lihaila/skylark-manager/releases/latest)（100% 本地运行的 Mac/Windows/Linux 桌面端），一键自动部署 **Skylarp FEC + VLESS Reality + Hysteria2** 并生成手机扫码二维码。
+
+如需从源码手动编译部署：
 
 ```bash
 go build -trimpath -ldflags "-s -w" ./cmd/skylarp-server

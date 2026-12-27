@@ -60,7 +60,17 @@ Additional verified tests:
 
 ## Quick Start
 
-### 1. Server
+### 1. One-Line Linux VPS Install (Recommended)
+
+Works on any Ubuntu / Debian / CentOS / Rocky / Oracle Cloud Linux VPS (`amd64` & `arm64`). Automatically tunes BBR + 16 MB UDP buffers, opens UDP `55100–55107`, installs `skylarp-server`, starts the systemd service, and prints a ready-to-import `skylarp://` link:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lihaila/skylarp/main/scripts/install.sh | sudo bash
+```
+
+> Prefer a GUI wizard? Use [**Skylark Manager**](https://github.com/Lihaila/skylark-manager/releases/latest) (free, 100% local macOS/Windows/Linux desktop app) to deploy **Skylarp FEC + VLESS Reality + Hysteria2** in one click with QR codes.
+
+To build and run manually from source:
 
 ```bash
 go build -trimpath -ldflags "-s -w" ./cmd/skylarp-server
