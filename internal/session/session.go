@@ -902,7 +902,7 @@ func (s *Session) startPQUpgrade() {
 	s.pqMu.Unlock()
 
 	total := (len(ekBytes) + pqChunkSize - 1) / pqChunkSize
-	for attempt := 0; attempt < 5 && !s.pqDone.Load() && !s.closed.Load(); attempt++ {
+	for attempt := 0; attempt < 8 && !s.pqDone.Load() && !s.closed.Load(); attempt++ {
 		for i := 0; i < total; i++ {
 			start := i * pqChunkSize
 			end := start + pqChunkSize
@@ -915,7 +915,7 @@ func (s *Session) startPQUpgrade() {
 		select {
 		case <-s.doneCh:
 			return
-		case <-time.After(400 * time.Millisecond):
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }

@@ -286,7 +286,12 @@ func TestWeakNetworkEndToEnd(t *testing.T) {
 	t.Logf("TCP Stream (8%% each-way loss, 60-100ms RTT): 512KiB echo in %v (%.2f Mbps aggregate)", elapsed.Round(time.Millisecond), mbps)
 
 	// 8. Verify PQ ML-KEM-768 upgrade completed seamlessly in the background
+	pqDeadline := time.Now().Add(1500 * time.Millisecond)
 	st := client.Stats()
+	for !st.PQActive && time.Now().Before(pqDeadline) {
+		time.Sleep(50 * time.Millisecond)
+		st = client.Stats()
+	}
 	t.Logf("Session stats: pq=%v paths=%d srtt=%v loss=%.2f%% pmtu=%d", st.PQActive, st.Paths, st.SRTT, st.LossRate*100, st.PMTU)
 	if !st.PQActive {
 		t.Fatalf("expected ML-KEM-768 post-quantum epoch 1 to be active")
