@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -45,6 +47,7 @@ func main() {
 		sni        = flag.String("sni", "www.bing.com", "SNI used in printed -link")
 		name       = flag.String("name", "skylarp", "Node name used in printed -link")
 		genSecret  = flag.Bool("gen-password", false, "Generate a strong random password and exit")
+		pprofAddr  = flag.String("pprof", "", "Optional pprof HTTP listen address (e.g. 127.0.0.1:6060)")
 	)
 	flag.Parse()
 
@@ -144,6 +147,9 @@ func main() {
 	srv, err := skylarp.NewServer(cfg)
 	if err != nil {
 		log.Fatalf("init server: %v", err)
+	}
+	if *pprofAddr != "" {
+		go func() { _ = http.ListenAndServe(*pprofAddr, nil) }()
 	}
 	if err := srv.Start(); err != nil {
 		log.Fatalf("start server: %v", err)

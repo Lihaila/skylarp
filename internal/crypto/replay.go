@@ -6,11 +6,11 @@ import (
 )
 
 const (
-	replayWords = 64
-	replaySize  = replayWords * 64 // 4096-packet sliding window (multipath friendly)
+	replayWords = 256
+	replaySize  = replayWords * 64 // 16384-packet sliding window (high-BDP multipath friendly)
 )
 
-// ReplayWindow is a thread-safe 4096-bit sliding replay filter.
+// ReplayWindow is a thread-safe 16384-bit sliding replay filter.
 // Accept must ONLY be called after AEAD authentication succeeds.
 type ReplayWindow struct {
 	mu      sync.Mutex
@@ -33,8 +33,8 @@ func (w *ReplayWindow) checkLocked(seq uint64) bool {
 	if seq > w.maxSeq {
 		return true
 	}
-	diff := w.maxSeq - seq
-	if diff >= replaySize {
+	// Strict 64-bit word bound prevents late packets from colliding with future bits in maxSeq's head word!
+	if (w.maxSeq/64)-(seq/64) >= replayWords {
 		return false
 	}
 	word := (seq / 64) % replayWords
@@ -72,8 +72,8 @@ func (w *ReplayWindow) Accept(seq uint64) bool {
 		return true
 	}
 
-	diff := w.maxSeq - seq
-	if diff >= replaySize {
+	// Strict 64-bit word bound prevents late packets from polluting future bits in maxSeq's head word!
+	if (w.maxSeq/64)-(seq/64) >= replayWords {
 		return false
 	}
 	word := (seq / 64) % replayWords

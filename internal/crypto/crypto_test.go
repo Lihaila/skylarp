@@ -115,3 +115,24 @@ func TestHandshakeReplayAndPQUpgrade(t *testing.T) {
 		t.Fatalf("epoch 1 open failed: %v", err)
 	}
 }
+
+func TestReplayWindowHeadWordNoPollution(t *testing.T) {
+	var rw ReplayWindow
+	// Advance head to 20000 (word 312, bit 32).
+	if !rw.Accept(20000) {
+		t.Fatal("Accept(20000) failed")
+	}
+	// Late packet in the exact same modular word (20000 - replaySize + 1 = 3617):
+	// diff == replaySize-1 < replaySize, yet shares head word 312%256 with future seq 20001!
+	late := uint64(20000) - replaySize + 1
+	if rw.Accept(late) {
+		t.Fatalf("late packet seq=%d sharing head word must be rejected", late)
+	}
+	// Advance past 20001 so 20001 arrives slightly out of order; it MUST NOT be falsely marked as replay!
+	if !rw.Accept(20002) {
+		t.Fatal("Accept(20002) failed")
+	}
+	if !rw.Accept(20001) {
+		t.Fatal("Accept(20001) was falsely rejected due to head-word pollution!")
+	}
+}

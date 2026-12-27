@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"sync"
 	"sync/atomic"
 )
 
@@ -54,8 +53,7 @@ type SessionCipher struct {
 	txHdrAES cipher.Block
 	rxHdrAES cipher.Block
 
-	mu      sync.RWMutex
-	epochs  [2]epochKeys
+	epochs  [2]atomic.Pointer[epochKeys]
 	txEpoch atomic.Uint32
 
 	txSeq    atomic.Uint64
@@ -98,7 +96,7 @@ func newSessionCipher(sessionID [8]byte, isClient bool, master0, transcript [32]
 	if err != nil {
 		return nil, err
 	}
-	sc.epochs[0] = ek0
+	sc.epochs[0].Store(&ek0)
 	return sc, nil
 }
 
@@ -120,9 +118,7 @@ func (sc *SessionCipher) InstallPQ(mlkemSS []byte, activateTx bool) error {
 	if err != nil {
 		return err
 	}
-	sc.mu.Lock()
-	sc.epochs[1] = ek1
-	sc.mu.Unlock()
+	sc.epochs[1].Store(&ek1)
 	if activateTx {
 		sc.txEpoch.Store(1)
 	}
@@ -144,10 +140,7 @@ func (sc *SessionCipher) IsPQActive() bool {
 func (sc *SessionCipher) Seal(dst, payload []byte, pathID uint8) ([]byte, uint64) {
 	seq := sc.txSeq.Add(1)
 	epoch := sc.txEpoch.Load() & 1
-
-	sc.mu.RLock()
-	ek := sc.epochs[epoch]
-	sc.mu.RUnlock()
+	ek := sc.epochs[epoch].Load()
 
 	totalLen := HeaderSize + InnerMetaSize + len(payload) + GCMTagSize
 	if cap(dst) < totalLen {
@@ -217,10 +210,8 @@ func (sc *SessionCipher) Open(dst, packet []byte) ([]byte, uint8, uint64, error)
 	}
 
 	epoch := (hdr[0] & keyPhaseBit) >> 2
-	sc.mu.RLock()
-	ek := sc.epochs[epoch]
-	sc.mu.RUnlock()
-	if !ek.ready {
+	ek := sc.epochs[epoch].Load()
+	if ek == nil || !ek.ready {
 		return nil, 0, 0, ErrEpochNotReady
 	}
 

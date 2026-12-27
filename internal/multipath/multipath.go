@@ -152,26 +152,49 @@ func (p *Path) Metrics() (srtt, rttVar, minRTT time.Duration, loss float64, aliv
 	return
 }
 
+// bulkTable is an immutable 64-slot lock-free weighted path table rebuilt periodically.
+type bulkTable struct {
+	slots [64]*Path
+}
+
+// aggSnapshot is an immutable lock-free cache of AggregateTelemetry updated periodically.
+type aggSnapshot struct {
+	minRTT  time.Duration
+	srtt    time.Duration
+	rttVar  time.Duration
+	avgLoss float64
+}
+
 // Manager manages all UDP paths of a single session and performs adaptive scheduling.
 type Manager struct {
 	mu    sync.RWMutex
 	paths []*Path
 	byID  [MaxPaths]*Path
 
-	// Session-level RX packet loss tracker using a 128-packet reorder-tolerant bitmap
-	rxMu       sync.Mutex
-	rxInit     bool
-	rxMaxSeq   uint64
-	rxBitmap   [2]uint64 // covers [rxMaxSeq-127 .. rxMaxSeq]
+	// Lock-free hot-path scheduler & telemetry cache (eliminates per-packet time.Now/mutex overhead!)
+	table atomic.Pointer[bulkTable]
+	agg   atomic.Pointer[aggSnapshot]
+
+	// Session-level RX packet loss tracker using a 2048-packet reorder-tolerant bitmap
+	rxMu        sync.Mutex
+	rxInit      bool
+	rxMaxSeq    uint64
+	rxBitmap    [32]uint64 // covers [rxMaxSeq-2047 .. rxMaxSeq] (~60ms reorder window at 50 MB/s!)
 	rxEvaluated uint64
 	rxLostEval  uint64
-	rxLossEWMA float64
+	rxLossEWMA  float64
 
 	rrCounter atomic.Uint64
 }
 
 func NewManager() *Manager {
-	return &Manager{}
+	m := &Manager{}
+	m.agg.Store(&aggSnapshot{
+		minRTT: defaultInitialRTT,
+		srtt:   defaultInitialRTT,
+		rttVar: defaultInitialRTT / 2,
+	})
+	return m
 }
 
 // AddPath registers or updates a path by ID.
@@ -194,7 +217,99 @@ func (m *Manager) AddPath(id uint8, conn net.PacketConn, remote *net.UDPAddr) *P
 	p := newPath(id, conn, remote)
 	m.byID[id] = p
 	m.paths = append(m.paths, p)
+	m.rebuildTableLocked()
 	return p
+}
+
+// RefreshScheduler rebuilds the lock-free weighted PickBulk table and refreshes cached telemetry.
+func (m *Manager) RefreshScheduler() {
+	m.mu.RLock()
+	m.rebuildTableLocked()
+	m.refreshAggLocked()
+	m.mu.RUnlock()
+}
+
+func (m *Manager) refreshAggLocked() {
+	if len(m.paths) == 0 {
+		return
+	}
+	minRTT := time.Hour
+	var sumSRTT, sumVar time.Duration
+	var sumLoss float64
+	aliveCnt := 0
+	for _, p := range m.paths {
+		s, v, mr, l, alive := p.Metrics()
+		if !alive {
+			continue
+		}
+		aliveCnt++
+		if mr < minRTT {
+			minRTT = mr
+		}
+		sumSRTT += s
+		sumVar += v
+		sumLoss += l
+	}
+	if aliveCnt == 0 {
+		s, v, mr, l, _ := m.paths[0].Metrics()
+		m.agg.Store(&aggSnapshot{minRTT: mr, srtt: s, rttVar: v, avgLoss: l})
+		return
+	}
+	m.agg.Store(&aggSnapshot{
+		minRTT:  minRTT,
+		srtt:    sumSRTT / time.Duration(aliveCnt),
+		rttVar:  sumVar / time.Duration(aliveCnt),
+		avgLoss: sumLoss / float64(aliveCnt),
+	})
+}
+
+func (m *Manager) rebuildTableLocked() {
+	n := len(m.paths)
+	if n == 0 {
+		m.table.Store(nil)
+		return
+	}
+	var scores [MaxPaths]float64
+	var total float64
+	for i, p := range m.paths {
+		srtt, _, _, loss, alive := p.Metrics()
+		if !alive {
+			scores[i] = 0.02
+		} else {
+			surv := 1.0 - loss
+			if surv < 0.05 {
+				surv = 0.05
+			}
+			rttMs := float64(srtt.Milliseconds())
+			if rttMs < 5 {
+				rttMs = 5
+			}
+			sc := (surv * surv * surv) / (rttMs / 50.0)
+			if sc < 0.05 {
+				sc = 0.05
+			}
+			scores[i] = sc
+		}
+		total += scores[i]
+	}
+	tbl := &bulkTable{}
+	// Interleave slots cleanly using smooth weighted round-robin so consecutive packets
+	// stripe evenly across ALL healthy paths (maximizes multi-path aggregation & avoids bursts!).
+	var cur [MaxPaths]float64
+	for slot := 0; slot < 64; slot++ {
+		bestIdx := 0
+		bestVal := -1e9
+		for i := 0; i < n; i++ {
+			cur[i] += scores[i]
+			if cur[i] > bestVal {
+				bestVal = cur[i]
+				bestIdx = i
+			}
+		}
+		cur[bestIdx] -= total
+		tbl.slots[slot] = m.paths[bestIdx]
+	}
+	m.table.Store(tbl)
 }
 
 // GetPath returns the path with the given ID, or nil.
@@ -218,34 +333,40 @@ func (m *Manager) AllPaths() []*Path {
 }
 
 // RecordSessionRx updates the receiver's observed packet loss estimator from monotonic session seqs.
-func (m *Manager) RecordSessionRx(pathID uint8, seq uint64, bytes int, remote *net.UDPAddr, now time.Time) *Path {
+func (m *Manager) RecordSessionRx(pathID uint8, seq uint64, bytes int, conn net.PacketConn, remote *net.UDPAddr, now time.Time) *Path {
 	p := m.GetPath(pathID)
 	if p == nil && remote != nil {
-		p = m.AddPath(pathID, nil, remote)
+		p = m.AddPath(pathID, conn, remote)
 	}
 	if p != nil {
 		if remote != nil {
 			p.SetRemoteAddr(remote)
 		}
+		if conn != nil && p.Conn() != conn {
+			p.mu.Lock()
+			p.conn = conn
+			p.mu.Unlock()
+		}
 		p.RecordRx(bytes, now)
 	}
 
+	const rxWin = 2048
+	const rxWords = 32
 	m.rxMu.Lock()
 	if !m.rxInit {
 		m.rxInit = true
 		m.rxMaxSeq = seq
-		m.rxBitmap[(seq/64)%2] = uint64(1) << (seq % 64)
+		m.rxBitmap[(seq/64)%rxWords] = uint64(1) << (seq % 64)
 	} else if seq > m.rxMaxSeq {
-		// Retire slots falling off the 128-packet trailing edge: any 0-bit was genuinely lost!
 		advance := seq - m.rxMaxSeq
-		if advance > 256 {
-			advance = 256
+		if advance > rxWin {
+			advance = rxWin
 		}
 		for step := uint64(1); step <= advance; step++ {
 			cur := m.rxMaxSeq + step
-			if cur >= 128 {
-				oldSeq := cur - 128
-				w := (oldSeq / 64) % 2
+			if cur >= rxWin {
+				oldSeq := cur - rxWin
+				w := (oldSeq / 64) % rxWords
 				bit := uint64(1) << (oldSeq % 64)
 				m.rxEvaluated++
 				if (m.rxBitmap[w] & bit) == 0 {
@@ -255,30 +376,46 @@ func (m *Manager) RecordSessionRx(pathID uint8, seq uint64, bytes int, remote *n
 			}
 		}
 		m.rxMaxSeq = seq
-		m.rxBitmap[(seq/64)%2] |= uint64(1) << (seq % 64)
-		if m.rxEvaluated >= 64 {
+		m.rxBitmap[(seq/64)%rxWords] |= uint64(1) << (seq % 64)
+		if m.rxEvaluated >= 256 {
 			sample := float64(m.rxLostEval) / float64(m.rxEvaluated)
 			if m.rxLossEWMA == 0 {
 				m.rxLossEWMA = sample
 			} else {
-				m.rxLossEWMA = 0.65*m.rxLossEWMA + 0.35*sample
+				m.rxLossEWMA = 0.70*m.rxLossEWMA + 0.30*sample
 			}
 			m.rxEvaluated = 0
 			m.rxLostEval = 0
 		}
-	} else if m.rxMaxSeq-seq < 128 {
-		m.rxBitmap[(seq/64)%2] |= uint64(1) << (seq % 64)
+	} else if m.rxMaxSeq-seq < rxWin {
+		m.rxBitmap[(seq/64)%rxWords] |= uint64(1) << (seq % 64)
 	}
 	m.rxMu.Unlock()
 	return p
 }
 
 // RxLossQ16 returns our current measured inbound loss rate scaled to [0, 65535] for peer feedback.
+// Uses the 2048-packet reorder-immune EWMA once warm, or an exact early-window scan during the
+// first 2048 packets so short/new sessions lock onto true link loss within ~100 packets!
 func (m *Manager) RxLossQ16() uint16 {
 	m.rxMu.Lock()
 	loss := m.rxLossEWMA
-	if loss == 0 && m.rxEvaluated >= 16 {
+	if loss == 0 && m.rxEvaluated >= 64 {
 		loss = float64(m.rxLostEval) / float64(m.rxEvaluated)
+	}
+	if loss == 0 && m.rxInit && m.rxMaxSeq >= 96 && m.rxMaxSeq < 2048 {
+		// Exact early-session loss scan on [1 .. rxMaxSeq-64] (leaves 64-pkt reorder margin)
+		end := m.rxMaxSeq - 64
+		var tot, lost uint64
+		for s := uint64(1); s <= end; s++ {
+			tot++
+			if (m.rxBitmap[(s/64)%32] & (uint64(1) << (s % 64))) == 0 {
+				lost++
+			}
+		}
+		if tot > 0 {
+			loss = float64(lost) / float64(tot)
+		}
 	}
 	m.rxMu.Unlock()
 	if loss < 0 {
@@ -305,70 +442,20 @@ func (m *Manager) BuildPathStats() []frame.PathStatEntry {
 	return out
 }
 
-// PickBulk selects the next path for bulk stream/data packets using loss-and-RTT-weighted striping.
+// PickBulk selects the next path in O(1) lock-free using contiguous 32-packet bursts per path.
+// Burst striping preserves multi-path bandwidth aggregation while maximizing Linux sendmmsg batching!
 func (m *Manager) PickBulk() *Path {
+	if tbl := m.table.Load(); tbl != nil {
+		idx := (m.rrCounter.Add(1) >> 5) & 63
+		return tbl.slots[idx]
+	}
 	m.mu.RLock()
-	paths := m.paths
+	var p *Path
+	if len(m.paths) > 0 {
+		p = m.paths[0]
+	}
 	m.mu.RUnlock()
-
-	n := len(paths)
-	if n == 0 {
-		return nil
-	}
-	if n == 1 {
-		return paths[0]
-	}
-
-	var scores [MaxPaths]float64
-	var total float64
-	var bestAlive *Path
-	var bestScore float64 = -1
-
-	for i, p := range paths {
-		srtt, _, _, loss, alive := p.Metrics()
-		if !alive {
-			scores[i] = 0.01 // tiny probe weight so recovered paths rejoin
-		} else {
-			surv := 1.0 - loss
-			if surv < 0.05 {
-				surv = 0.05
-			}
-			rttMs := float64(srtt.Milliseconds())
-			if rttMs < 5 {
-				rttMs = 5
-			}
-			sc := (surv * surv * surv) / (rttMs / 50.0)
-			if sc < 0.02 {
-				sc = 0.02
-			}
-			scores[i] = sc
-			if sc > bestScore {
-				bestScore = sc
-				bestAlive = p
-			}
-		}
-		total += scores[i]
-	}
-
-	if total <= 0 {
-		if bestAlive != nil {
-			return bestAlive
-		}
-		return paths[0]
-	}
-
-	// Deterministic low-overhead weighted stride using golden-ratio hash on rrCounter
-	tick := m.rrCounter.Add(1)
-	frac := float64((tick*2654435761)&0xffff) / 65536.0
-	target := frac * total
-	var acc float64
-	for i, p := range paths {
-		acc += scores[i]
-		if acc >= target {
-			return p
-		}
-	}
-	return paths[n-1]
+	return p
 }
 
 // PickControl returns the best 1 path (or top 2 paths if loss > 3%) for latency-critical control frames.
@@ -412,39 +499,12 @@ func (m *Manager) PickControl() []*Path {
 	return []*Path{first}
 }
 
-// AggregateTelemetry returns (minRTT, srtt, rttVar, avgLoss) across alive paths.
+// AggregateTelemetry returns cached (minRTT, srtt, rttVar, avgLoss) in O(1) lock-free (zero syscalls!).
 func (m *Manager) AggregateTelemetry() (minRTT, srtt, rttVar time.Duration, avgLoss float64) {
-	m.mu.RLock()
-	paths := m.paths
-	m.mu.RUnlock()
-
-	if len(paths) == 0 {
-		return defaultInitialRTT, defaultInitialRTT, defaultInitialRTT / 2, 0
+	if snap := m.agg.Load(); snap != nil {
+		return snap.minRTT, snap.srtt, snap.rttVar, snap.avgLoss
 	}
-
-	minRTT = time.Hour
-	var sumSRTT, sumVar time.Duration
-	var sumLoss float64
-	aliveCnt := 0
-
-	for _, p := range paths {
-		s, v, mr, l, alive := p.Metrics()
-		if !alive {
-			continue
-		}
-		aliveCnt++
-		if mr < minRTT {
-			minRTT = mr
-		}
-		sumSRTT += s
-		sumVar += v
-		sumLoss += l
-	}
-	if aliveCnt == 0 {
-		s, v, mr, l, _ := paths[0].Metrics()
-		return mr, s, v, l
-	}
-	return minRTT, sumSRTT / time.Duration(aliveCnt), sumVar / time.Duration(aliveCnt), sumLoss / float64(aliveCnt)
+	return defaultInitialRTT, defaultInitialRTT, defaultInitialRTT / 2, 0
 }
 
 // CloseAll closes all client-owned UDP sockets.

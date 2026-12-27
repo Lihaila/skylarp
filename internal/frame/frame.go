@@ -17,6 +17,7 @@ const (
 	TypeClose      byte = 0x06
 	TypePQInit     byte = 0x07
 	TypePQResp     byte = 0x08
+	TypeAck        byte = 0x09
 
 	TypeStreamSYN    byte = 0x10
 	TypeStreamSYNACK byte = 0x11
@@ -183,6 +184,20 @@ func AppendProbeResp(dst []byte, probeID uint32, wireLen uint16) []byte {
 	return binary.BigEndian.AppendUint16(dst, wireLen)
 }
 
+func AppendAck(dst []byte, cumSeq, largestSeq uint64, words []uint64) []byte {
+	if len(words) > 128 {
+		words = words[:128]
+	}
+	dst = append(dst, TypeAck)
+	dst = binary.BigEndian.AppendUint64(dst, cumSeq)
+	dst = binary.BigEndian.AppendUint64(dst, largestSeq)
+	dst = append(dst, byte(len(words)))
+	for _, w := range words {
+		dst = binary.BigEndian.AppendUint64(dst, w)
+	}
+	return dst
+}
+
 func AppendClose(dst []byte, code uint16) []byte {
 	dst = append(dst, TypeClose)
 	return binary.BigEndian.AppendUint16(dst, code)
@@ -220,8 +235,8 @@ func AppendStreamDATA(dst []byte, streamID uint32, offset uint64, fin bool, data
 }
 
 func AppendStreamSACK(dst []byte, streamID uint32, cumAck uint64, window uint32, ranges []SACKRange) []byte {
-	if len(ranges) > 16 {
-		ranges = ranges[:16]
+	if len(ranges) > 64 {
+		ranges = ranges[:64]
 	}
 	dst = append(dst, TypeStreamSACK)
 	dst = binary.BigEndian.AppendUint32(dst, streamID)
@@ -282,6 +297,7 @@ type Visitor interface {
 	OnClose(code uint16)
 	OnPQInit(seq, total uint8, chunk []byte)
 	OnPQResp(seq, total uint8, chunk []byte)
+	OnAck(cumSeq, largestSeq uint64, words []uint64)
 	OnStreamSYN(streamID uint32, addr Addr)
 	OnStreamSYNACK(streamID uint32, status uint8)
 	OnStreamDATA(streamID uint32, offset uint64, fin bool, data []byte)
@@ -399,6 +415,24 @@ func Walk(b []byte, v Visitor) error {
 				v.OnPQResp(seq, tot, chunk)
 			}
 
+		case TypeAck:
+			if len(b) < 17 {
+				return ErrTruncatedFrame
+			}
+			cumSeq := binary.BigEndian.Uint64(b[0:8])
+			largest := binary.BigEndian.Uint64(b[8:16])
+			wc := int(b[16])
+			b = b[17:]
+			if wc > 128 || len(b) < wc*8 {
+				return ErrTruncatedFrame
+			}
+			var words [128]uint64
+			for i := 0; i < wc; i++ {
+				words[i] = binary.BigEndian.Uint64(b[0:8])
+				b = b[8:]
+			}
+			v.OnAck(cumSeq, largest, words[:wc])
+
 		case TypeStreamSYN:
 			if len(b) < 5 {
 				return ErrTruncatedFrame
@@ -444,10 +478,10 @@ func Walk(b []byte, v Visitor) error {
 			win := binary.BigEndian.Uint32(b[12:16])
 			rc := int(b[16])
 			b = b[17:]
-			if rc > 16 || len(b) < rc*16 {
+			if rc > 64 || len(b) < rc*16 {
 				return ErrTruncatedFrame
 			}
-			var ranges [16]SACKRange
+			var ranges [64]SACKRange
 			for i := 0; i < rc; i++ {
 				ranges[i] = SACKRange{
 					Start: binary.BigEndian.Uint64(b[0:8]),

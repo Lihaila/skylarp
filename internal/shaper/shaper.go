@@ -2,6 +2,7 @@ package shaper
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -21,6 +22,7 @@ type Shaper struct {
 	pmtu    int
 	dropMin int
 	dropMax int
+	hasDrop atomic.Bool
 
 	sent   map[int]int
 	acked  map[int]int
@@ -71,16 +73,15 @@ func (s *Shaper) recalibrateLocked() {
 		s.pmtu = bestMTU
 	}
 
-	// 2. Detect contiguous drop window: sizes with >= 2 probes sent and 0 acks,
-	// bounded above by a larger size that succeeded. Expand the avoidance zone to the
-	// nearest proven-good sizes (prevGood..nextGood) so padded packets always land on
-	// a size empirically verified to pass through the middlebox!
+	// 2. Detect contiguous drop window: sizes with >= 4 probes sent and 0 acks,
+	// bounded above by a larger size that succeeded. Requiring 4/4 losses prevents
+	// random 5-15% internet packet loss from false-triggering a drop window.
 	var failMin, failMax int
 	for _, sz := range ProbeSizes {
 		if sz >= bestMTU {
 			break
 		}
-		if s.sent[sz] >= 2 && s.acked[sz] == 0 {
+		if s.sent[sz] >= 4 && s.acked[sz] == 0 {
 			if failMin == 0 {
 				failMin = sz
 			}
@@ -101,9 +102,11 @@ func (s *Shaper) recalibrateLocked() {
 		}
 		s.dropMin = lo
 		s.dropMax = hi
+		s.hasDrop.Store(true)
 	} else {
 		s.dropMin = 0
 		s.dropMax = 0
+		s.hasDrop.Store(false)
 	}
 }
 
@@ -126,6 +129,9 @@ func (s *Shaper) DropWindow() (int, int) {
 // PadBytes returns how many padding bytes (inside FramePad) should be added so that
 // a packet of currentWireLen lands safely at the proven-good size above the drop window.
 func (s *Shaper) PadBytes(currentWireLen int) int {
+	if !s.hasDrop.Load() {
+		return 0
+	}
 	s.mu.RLock()
 	lo, hi, mtu := s.dropMin, s.dropMax, s.pmtu
 	s.mu.RUnlock()

@@ -95,6 +95,10 @@ func main() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
+	st := client.Stats()
+	log.Printf("final stats pq=%v paths=%d srtt=%v minrtt=%v loss=%.2f%% pmtu=%d drop=[%d,%d] tx=%dKB rx=%dKB",
+		st.PQActive, st.Paths, st.SRTT.Round(time.Millisecond), st.MinRTT.Round(time.Millisecond),
+		st.LossRate*100, st.PMTU, st.DropMin, st.DropMax, st.TxBytes/1024, st.RxBytes/1024)
 	log.Println("shutting down...")
 }
 
@@ -211,14 +215,16 @@ func relay(local net.Conn, br *bufio.Reader, remote net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(remote, br)
+		buf := make([]byte, 256*1024)
+		_, _ = io.CopyBuffer(remote, br, buf)
 		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(local, remote)
+		buf := make([]byte, 256*1024)
+		_, _ = io.CopyBuffer(local, remote, buf)
 		if tc, ok := local.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

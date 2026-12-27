@@ -122,8 +122,7 @@ func (s *Server) Start() error {
 			_ = s.Close()
 			return err
 		}
-		_ = conn.SetReadBuffer(8 << 20)
-		_ = conn.SetWriteBuffer(8 << 20)
+		setMaxUDPBuffers(conn)
 		s.conns = append(s.conns, conn)
 	}
 
@@ -170,9 +169,7 @@ func (s *Server) serveConn(conn *net.UDPConn) {
 			}
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
-		s.handleDatagram(conn, raddr, pkt)
+		s.handleDatagram(conn, raddr, buf[:n])
 	}
 }
 
@@ -184,7 +181,7 @@ func (s *Server) handleDatagram(conn *net.UDPConn, raddr *net.UDPAddr, pkt []byt
 			entry := s.sessions[sid]
 			s.mu.RUnlock()
 			if entry != nil && entry.mode == mimic.ModeQUIC {
-				_ = entry.sess.HandlePacket(pkt, raddr)
+				_ = entry.sess.HandlePacket(pkt, conn, raddr)
 				return
 			}
 		}
@@ -199,7 +196,9 @@ func (s *Server) handleDatagram(conn *net.UDPConn, raddr *net.UDPAddr, pkt []byt
 		}
 		// Active probe or stranger QUIC traffic -> transparently relay to real HTTP/3 fallback site!
 		if s.fallback != nil {
-			s.fallback.Forward(raddr, sni, pkt)
+			cp := make([]byte, len(pkt))
+			copy(cp, pkt)
+			s.fallback.Forward(raddr, sni, cp)
 		}
 		return
 	}
@@ -223,7 +222,7 @@ func (s *Server) handleDatagram(conn *net.UDPConn, raddr *net.UDPAddr, pkt []byt
 				entry := s.sessions[sid]
 				s.mu.RUnlock()
 				if entry != nil && entry.mode == mode {
-					_ = entry.sess.HandlePacket(unwrapped, raddr)
+					_ = entry.sess.HandlePacket(unwrapped, conn, raddr)
 					return
 				}
 			}
@@ -265,7 +264,7 @@ func (s *Server) acceptHandshake(conn *net.UDPConn, raddr *net.UDPAddr, chRaw []
 	}
 
 	pm := multipath.NewManager()
-	pm.AddPath(0, nil, raddr)
+	pm.AddPath(0, conn, raddr)
 
 	maxRateBps := float64(s.cfg.DownMbps) * 125_000
 	sess := session.New(res.Cipher, pm, session.Options{
@@ -284,14 +283,6 @@ func (s *Server) acceptHandshake(conn *net.UDPConn, raddr *net.UDPAddr, chRaw []
 		IdleTimeout:   s.cfg.IdleTimeout,
 		LocalAddr:     conn.LocalAddr(),
 		RemoteAddr:    raddr,
-		SendPacketFn: func(p *multipath.Path, wire []byte) error {
-			dst := p.RemoteAddr()
-			if dst == nil {
-				dst = raddr
-			}
-			_, werr := conn.WriteToUDP(wire, dst)
-			return werr
-		},
 		OnIncomingSYN: s.handleIncomingStream,
 		OnIncomingUDP: s.handleIncomingUDP,
 		OnClosed: func(sid [8]byte) {
@@ -336,14 +327,16 @@ func (s *Server) handleIncomingStream(sess *session.Session, st *stream.Stream, 
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(targetConn, st)
+			buf := make([]byte, 256*1024)
+			_, _ = io.CopyBuffer(targetConn, st, buf)
 			if tc, ok := targetConn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(st, targetConn)
+			buf := make([]byte, 256*1024)
+			_, _ = io.CopyBuffer(st, targetConn, buf)
 			_ = st.CloseWrite()
 		}()
 		wg.Wait()

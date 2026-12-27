@@ -32,12 +32,40 @@ type HARQRequest struct {
 	Deficit uint8
 }
 
+// fecBufPool recycles 1.5KB FEC row buffers across generations to eliminate GC churn at 500+ Mbps.
+var fecBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 1500)
+		return &b
+	},
+}
+
+func getFECBuf(n int) (*[]byte, []byte) {
+	bp := fecBufPool.Get().(*[]byte)
+	if cap(*bp) < n {
+		nb := make([]byte, n)
+		*bp = nb
+		return bp, nb
+	}
+	b := (*bp)[:n]
+	return bp, b
+}
+
 type cachedGen struct {
 	genID         uint32
 	sources       [][]byte // each entry is [origLen(2B) | payload], padded to maxLen on repair gen
+	pooledBufs    []*[]byte
 	maxLen        int
 	nextRepairIdx uint8
 	createdAt     time.Time
+}
+
+func (g *cachedGen) release() {
+	for _, bp := range g.pooledBufs {
+		fecBufPool.Put(bp)
+	}
+	g.pooledBufs = nil
+	g.sources = nil
 }
 
 // Encoder implements systematic RLNC FEC generation encoding with bounded HARQ history cache.
@@ -75,12 +103,31 @@ func NewEncoder(genSize, minRepairs int, targetLoss float64) *Encoder {
 	}
 }
 
-// AddSource registers a source payload in the current generation.
-// Returns (genID, idx, repairs) where repairs is non-nil if the generation just completed.
-func (e *Encoder) AddSource(payload []byte, lossRate float64, now time.Time) (uint32, uint8, []RepairPacket) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// SealedGen is a finalized FEC generation ready for lock-free repair computation on a worker goroutine.
+type SealedGen struct {
+	g *cachedGen
+}
 
+// GenerateRepairs computes count GF(2^8) repair symbols for a detached SealedGen (lock-free, goroutine-safe).
+func (sg *SealedGen) GenerateRepairs(count int) []RepairPacket {
+	if sg == nil || sg.g == nil || count <= 0 {
+		return nil
+	}
+	return generateRepairsForGen(sg.g, count)
+}
+
+// Release returns pooled source row buffers back to fecBufPool after async repair generation completes.
+func (sg *SealedGen) Release() {
+	if sg != nil && sg.g != nil {
+		sg.g.release()
+		sg.g = nil
+	}
+}
+
+// AddSourceAsync registers a source payload in the current generation and returns a detached *SealedGen
+// when the generation completes, allowing the caller to compute GF(2^8) repairs asynchronously on another core!
+func (e *Encoder) AddSourceAsync(payload []byte, now time.Time) (uint32, uint8, *SealedGen) {
+	e.mu.Lock()
 	if e.curGen == nil {
 		e.curGen = &cachedGen{
 			genID:     e.nextGenID,
@@ -91,34 +138,119 @@ func (e *Encoder) AddSource(payload []byte, lossRate float64, now time.Time) (ui
 	}
 
 	idx := uint8(len(e.curGen.sources))
-	// Prepend 2-byte exact original length so variable-size packets decode losslessly.
-	entry := make([]byte, 2+len(payload))
+	bp, entry := getFECBuf(2 + len(payload))
 	binary.BigEndian.PutUint16(entry[0:2], uint16(len(payload)))
 	copy(entry[2:], payload)
 	e.curGen.sources = append(e.curGen.sources, entry)
+	e.curGen.pooledBufs = append(e.curGen.pooledBufs, bp)
 	if len(entry) > e.curGen.maxLen {
 		e.curGen.maxLen = len(entry)
 	}
 	genID := e.curGen.genID
 
+	var sealed *cachedGen
 	if len(e.curGen.sources) >= e.genSize {
-		repairs := e.sealCurrentLocked(lossRate, now)
-		return genID, idx, repairs
+		sealed = e.curGen
+		e.curGen = nil
+	}
+	e.mu.Unlock()
+	if sealed != nil {
+		return genID, idx, &SealedGen{g: sealed}
 	}
 	return genID, idx, nil
 }
 
+// AddSourceWithRepairs registers a source payload in the current generation and computes repairs
+// OUTSIDE the encoder mutex when the generation seals (zero lock contention on multi-core servers!).
+// If overrideRepairs >= 0, exactly overrideRepairs repair symbols are generated instead of the binomial table.
+func (e *Encoder) AddSourceWithRepairs(payload []byte, lossRate float64, overrideRepairs int, now time.Time) (uint32, uint8, []RepairPacket) {
+	e.mu.Lock()
+	if e.curGen == nil {
+		e.curGen = &cachedGen{
+			genID:     e.nextGenID,
+			createdAt: now,
+		}
+		e.nextGenID++
+		e.curStart = now
+	}
+
+	idx := uint8(len(e.curGen.sources))
+	bp, entry := getFECBuf(2 + len(payload))
+	binary.BigEndian.PutUint16(entry[0:2], uint16(len(payload)))
+	copy(entry[2:], payload)
+	e.curGen.sources = append(e.curGen.sources, entry)
+	e.curGen.pooledBufs = append(e.curGen.pooledBufs, bp)
+	if len(entry) > e.curGen.maxLen {
+		e.curGen.maxLen = len(entry)
+	}
+	genID := e.curGen.genID
+
+	var sealed *cachedGen
+	var rCount int
+	if len(e.curGen.sources) >= e.genSize {
+		sealed = e.detachCurrentLocked(now)
+		if overrideRepairs >= 0 {
+			rCount = overrideRepairs
+		} else {
+			rCount = ComputeRepairs(len(sealed.sources), lossRate, e.targetLoss, e.minRepairs)
+		}
+	}
+	e.mu.Unlock()
+
+	if sealed != nil && rCount > 0 {
+		return genID, idx, generateRepairsForGen(sealed, rCount)
+	}
+	return genID, idx, nil
+}
+
+// AddSource registers a source payload in the current generation using adaptive binomial redundancy.
+func (e *Encoder) AddSource(payload []byte, lossRate float64, now time.Time) (uint32, uint8, []RepairPacket) {
+	return e.AddSourceWithRepairs(payload, lossRate, -1, now)
+}
+
+// FlushIfIdleWithRepairs seals the open generation if flushInterval has elapsed.
+func (e *Encoder) FlushIfIdleWithRepairs(lossRate float64, overrideRepairs int, now time.Time) []RepairPacket {
+	e.mu.Lock()
+	if e.curGen == nil || len(e.curGen.sources) == 0 || now.Sub(e.curStart) < e.flushInterval {
+		e.mu.Unlock()
+		return nil
+	}
+	sealed := e.detachCurrentLocked(now)
+	rCount := overrideRepairs
+	if rCount < 0 {
+		rCount = ComputeRepairs(len(sealed.sources), lossRate, e.targetLoss, e.minRepairs)
+	}
+	e.mu.Unlock()
+	if sealed != nil && rCount > 0 {
+		return generateRepairsForGen(sealed, rCount)
+	}
+	return nil
+}
+
 // FlushIfIdle seals the open generation if flushInterval has elapsed since its first packet.
 func (e *Encoder) FlushIfIdle(lossRate float64, now time.Time) []RepairPacket {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.curGen == nil || len(e.curGen.sources) == 0 {
+	return e.FlushIfIdleWithRepairs(lossRate, -1, now)
+}
+
+// detachCurrentLocked closes curGen and inserts it into the bounded HARQ cache.
+func (e *Encoder) detachCurrentLocked(now time.Time) *cachedGen {
+	g := e.curGen
+	e.curGen = nil
+	if g == nil || len(g.sources) == 0 {
 		return nil
 	}
-	if now.Sub(e.curStart) < e.flushInterval {
-		return nil
+	g.createdAt = now
+	e.cache[g.genID] = g
+	e.order = append(e.order, g.genID)
+	for len(e.order) > e.maxCacheGens {
+		old := e.order[0]
+		e.order = e.order[1:]
+		if og := e.cache[old]; og != nil {
+			og.release()
+		}
+		delete(e.cache, old)
 	}
-	return e.sealCurrentLocked(lossRate, now)
+	return g
 }
 
 // HandleHARQ generates deficit+1 fresh repair symbols for a cached generation.
@@ -154,6 +286,9 @@ func (e *Encoder) sealCurrentLocked(lossRate float64, now time.Time) []RepairPac
 	for len(e.order) > e.maxCacheGens {
 		old := e.order[0]
 		e.order = e.order[1:]
+		if og := e.cache[old]; og != nil {
+			og.release()
+		}
 		delete(e.cache, old)
 	}
 
@@ -291,6 +426,11 @@ func (d *Decoder) OnRepair(genID uint32, k, repairIdx uint8, seed uint16, coded 
 	if g.k == 0 {
 		g.k = int(k)
 	} else if g.k != int(k) {
+		return nil
+	}
+	// Fast-path skip: if all k systematic source packets already arrived, mark solved with 0 GF256 ops!
+	if g.rank >= g.k {
+		g.solved = true
 		return nil
 	}
 	g.ensureLen(len(coded))

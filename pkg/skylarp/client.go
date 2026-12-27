@@ -3,7 +3,6 @@ package skylarp
 import (
 	"context"
 	"errors"
-	"math/rand"
 	"net"
 	"strconv"
 	"strings"
@@ -232,7 +231,7 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 
 	var sc *scrypto.SessionCipher
 	buf := make([]byte, 2048)
-	for attempt := 0; attempt < 8 && sc == nil; attempt++ {
+	for attempt := 0; attempt < 12 && sc == nil; attempt++ {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -254,18 +253,19 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 		}
 		pending = append(pending, pendingAttempt{ch: chState, dcid: quicDCID})
 
-		if _, err := primaryConn.WriteTo(wireCH, primary); err != nil {
+		targetEP := endpoints[attempt%len(endpoints)]
+		if _, err := primaryConn.WriteTo(wireCH, targetEP); err != nil {
 			_ = primaryConn.Close()
 			return nil, err
 		}
 
-		waitUntil := time.Now().Add(700 * time.Millisecond)
+		waitUntil := time.Now().Add(400 * time.Millisecond)
 		if waitUntil.After(deadline) {
 			waitUntil = deadline
 		}
 		for time.Now().Before(waitUntil) && sc == nil {
 			_ = primaryConn.SetReadDeadline(waitUntil)
-			n, _, rerr := primaryConn.ReadFrom(buf)
+			n, raddr, rerr := primaryConn.ReadFrom(buf)
 			if rerr != nil {
 				if ctx.Err() != nil {
 					_ = primaryConn.Close()
@@ -288,6 +288,9 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 				}
 				if cipher, _, ferr := pa.ch.Finish(shRaw); ferr == nil {
 					sc = cipher
+					if ua, ok := raddr.(*net.UDPAddr); ok {
+						primary = ua
+					}
 					break
 				}
 			}
@@ -365,7 +368,7 @@ func (c *Client) readPathLoop(sess *session.Session, p *multipath.Path, conn net
 		if ua, ok := raddr.(*net.UDPAddr); ok {
 			udpAddr = ua
 		}
-		_ = sess.HandlePacket(pkt, udpAddr)
+		_ = sess.HandlePacket(pkt, nil, udpAddr)
 		if sess.IsClosed() {
 			return
 		}
@@ -380,9 +383,23 @@ func (c *Client) openUDPSocket(ctx context.Context, serverAddr string) (net.Pack
 	if err != nil {
 		return nil, err
 	}
-	_ = conn.SetReadBuffer(4 << 20)
-	_ = conn.SetWriteBuffer(4 << 20)
+	setMaxUDPBuffers(conn)
 	return conn, nil
+}
+
+// setMaxUDPBuffers negotiates the largest kernel UDP buffer accepted by the OS
+// (e.g. 16 MiB on tuned Linux, ~6-7 MiB on macOS where kern.ipc.maxsockbuf=8 MiB rejects 16 MiB!).
+func setMaxUDPBuffers(conn *net.UDPConn) {
+	for _, sz := range []int{16 << 20, 8 << 20, 6 << 20, 4 << 20, 2 << 20, 1 << 20} {
+		if conn.SetReadBuffer(sz) == nil {
+			break
+		}
+	}
+	for _, sz := range []int{16 << 20, 8 << 20, 6 << 20, 4 << 20, 2 << 20, 1 << 20} {
+		if conn.SetWriteBuffer(sz) == nil {
+			break
+		}
+	}
 }
 
 func (c *Client) resolveEndpoints() ([]*net.UDPAddr, error) {
@@ -393,16 +410,19 @@ func (c *Client) resolveEndpoints() ([]*net.UDPAddr, error) {
 	}
 	eps = append(eps, primary)
 
-	// Expand port ranges (e.g. "55000:55099") onto the primary host for multipath port spreading
-	host, _, _ := net.SplitHostPort(c.cfg.Server)
+	// Expand port ranges (e.g. "55100:55107") deterministically across paths so every server port is utilized!
 	for _, pr := range c.cfg.ServerPorts {
 		parts := strings.Split(pr, ":")
 		if len(parts) == 2 {
 			lo, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
 			hi, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
 			if err1 == nil && err2 == nil && lo > 0 && hi >= lo && hi <= 65535 {
-				for k := 0; k < c.cfg.Paths && k < (hi-lo+1); k++ {
-					p := lo + rand.Intn(hi-lo+1)
+				span := hi - lo + 1
+				for k := 0; k < c.cfg.Paths && k < span; k++ {
+					p := lo + k
+					if p == primary.Port {
+						continue
+					}
 					eps = append(eps, &net.UDPAddr{IP: primary.IP, Port: p, Zone: primary.Zone})
 				}
 			}
@@ -410,7 +430,6 @@ func (c *Client) resolveEndpoints() ([]*net.UDPAddr, error) {
 			eps = append(eps, &net.UDPAddr{IP: primary.IP, Port: p, Zone: primary.Zone})
 		}
 	}
-	_ = host
 
 	// Resolve optional extra endpoints (e.g. IPv6 or backup entry)
 	for _, a := range c.cfg.Also {
