@@ -151,13 +151,11 @@ func New(c *scrypto.SessionCipher, paths *multipath.Manager, opts Options) *Sess
 	s.lastActive.Store(time.Now().UnixNano())
 
 	go s.maintenanceLoop()
-	if opts.IsClient {
-		if opts.EnablePQ {
-			go s.startPQUpgrade()
-		}
-		if opts.EnableCalib {
-			go s.runCalibration()
-		}
+	if opts.IsClient && opts.EnablePQ {
+		go s.startPQUpgrade()
+	}
+	if opts.EnableCalib {
+		go s.runCalibration()
 	}
 	return s
 }

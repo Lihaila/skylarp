@@ -72,21 +72,39 @@ func (s *Shaper) recalibrateLocked() {
 	}
 
 	// 2. Detect contiguous drop window: sizes with >= 2 probes sent and 0 acks,
-	// bounded above by a larger size that succeeded.
-	var dropMin, dropMax int
+	// bounded above by a larger size that succeeded. Expand the avoidance zone to the
+	// nearest proven-good sizes (prevGood..nextGood) so padded packets always land on
+	// a size empirically verified to pass through the middlebox!
+	var failMin, failMax int
 	for _, sz := range ProbeSizes {
 		if sz >= bestMTU {
 			break
 		}
 		if s.sent[sz] >= 2 && s.acked[sz] == 0 {
-			if dropMin == 0 {
-				dropMin = sz
+			if failMin == 0 {
+				failMin = sz
 			}
-			dropMax = sz
+			failMax = sz
 		}
 	}
-	s.dropMin = dropMin
-	s.dropMax = dropMax
+	if failMin > 0 {
+		lo := failMin
+		hi := failMax
+		for _, sz := range ProbeSizes {
+			if sz < failMin && s.acked[sz] > 0 {
+				lo = sz + 1
+			}
+			if sz > failMax && s.acked[sz] > 0 {
+				hi = sz
+				break
+			}
+		}
+		s.dropMin = lo
+		s.dropMax = hi
+	} else {
+		s.dropMin = 0
+		s.dropMax = 0
+	}
 }
 
 // PMTU returns the current effective wire MTU.
@@ -106,7 +124,7 @@ func (s *Shaper) DropWindow() (int, int) {
 }
 
 // PadBytes returns how many padding bytes (inside FramePad) should be added so that
-// a packet of currentWireLen avoids the drop window without exceeding PMTU.
+// a packet of currentWireLen lands safely at the proven-good size above the drop window.
 func (s *Shaper) PadBytes(currentWireLen int) int {
 	s.mu.RLock()
 	lo, hi, mtu := s.dropMin, s.dropMax, s.pmtu
@@ -115,8 +133,8 @@ func (s *Shaper) PadBytes(currentWireLen int) int {
 	if lo == 0 || hi == 0 {
 		return 0
 	}
-	if currentWireLen >= lo-8 && currentWireLen <= hi+8 {
-		target := hi + DefaultPadSlack
+	if currentWireLen >= lo && currentWireLen < hi {
+		target := hi
 		if target > mtu {
 			return 0
 		}

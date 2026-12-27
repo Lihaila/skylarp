@@ -278,6 +278,7 @@ func (s *Server) acceptHandshake(conn *net.UDPConn, raddr *net.UDPAddr, chRaw []
 		FECTargetLoss: s.cfg.FECTarget,
 		HARQEnabled:   s.cfg.HARQEnabled && (res.ClientFlags&scrypto.FlagHARQ) != 0,
 		EnablePQ:      true,
+		EnableCalib:   true,
 		InitialMTU:    s.cfg.MTU,
 		MaxRateBps:    maxRateBps,
 		IdleTimeout:   s.cfg.IdleTimeout,

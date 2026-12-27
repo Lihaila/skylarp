@@ -174,7 +174,7 @@ func (s *Stream) Tick(now time.Time) {
 					off: seg.offset,
 					fin: seg.fin,
 					dat: seg.data,
-					dup: loss > 0.05 && seg.retrans >= 2,
+					dup: (loss > 0.08 && seg.retrans >= 1) || (loss > 0.04 && seg.retrans >= 2),
 				})
 				budget--
 				if budget == 0 {
@@ -282,7 +282,7 @@ func (s *Stream) OnData(offset uint64, fin bool, data []byte, now time.Time) {
 		sendAckNow = true
 	}
 
-	if fin && s.recvNextOff >= s.recvFinOff {
+	if s.recvFin && s.recvNextOff >= s.recvFinOff {
 		signalChan(s.recvNotify)
 		sendAckNow = true
 	}
@@ -674,7 +674,7 @@ func (s *Stream) Close() error {
 	s.sendMu.Lock()
 	hasPending := len(s.unacked) > 0
 	if hasPending {
-		s.lingerUntil = time.Now().Add(4 * time.Second)
+		s.lingerUntil = time.Now().Add(15 * time.Second)
 		s.lingering.Store(true)
 	}
 	s.sendMu.Unlock()

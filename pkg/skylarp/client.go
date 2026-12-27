@@ -215,25 +215,9 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 		flags |= scrypto.FlagPQ
 	}
 
-	chState, chRaw, err := scrypto.NewClientHandshake(c.entry, flags, time.Now())
-	if err != nil {
-		_ = primaryConn.Close()
-		return nil, err
-	}
-
-	var wireCH []byte
-	var quicDCID [8]byte
-	if c.mode == mimic.ModeQUIC {
-		wireCH, quicDCID, _, err = mimic.WrapQUICClientInitial(c.entry, c.cfg.SNI, chRaw)
-		if err != nil {
-			_ = primaryConn.Close()
-			return nil, err
-		}
-	} else {
-		wireCH = mimic.WrapObfsHandshake(c.mode, c.entry.ObfsAES, chRaw)
-	}
-
-	// Perform 1-RTT handshake with bounded retries
+	// Perform 1-RTT handshake with bounded retries.
+	// Generate a fresh ephemeral ClientHello on each retry so that if a previous ServerHello
+	// was lost in transit, the server's anti-replay SeenKeyCache does not reject the retry.
 	deadline := time.Now().Add(8 * time.Second)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -245,6 +229,23 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 		if time.Now().After(deadline) {
 			break
 		}
+		chState, chRaw, herr := scrypto.NewClientHandshake(c.entry, flags, time.Now())
+		if herr != nil {
+			_ = primaryConn.Close()
+			return nil, herr
+		}
+		var wireCH []byte
+		var quicDCID [8]byte
+		if c.mode == mimic.ModeQUIC {
+			wireCH, quicDCID, _, herr = mimic.WrapQUICClientInitial(c.entry, c.cfg.SNI, chRaw)
+			if herr != nil {
+				_ = primaryConn.Close()
+				return nil, herr
+			}
+		} else {
+			wireCH = mimic.WrapObfsHandshake(c.mode, c.entry.ObfsAES, chRaw)
+		}
+
 		if _, err := primaryConn.WriteTo(wireCH, primary); err != nil {
 			_ = primaryConn.Close()
 			return nil, err
