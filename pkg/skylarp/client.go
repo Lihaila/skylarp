@@ -216,8 +216,15 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 	}
 
 	// Perform 1-RTT handshake with bounded retries.
-	// Generate a fresh ephemeral ClientHello on each retry so that if a previous ServerHello
-	// was lost in transit, the server's anti-replay SeenKeyCache does not reject the retry.
+	// Generate a fresh ephemeral ClientHello on each retry (so server anti-replay SeenKeyCache
+	// never rejects retries after lost ServerHello), and retain all in-flight attempts so a
+	// delayed ServerHello from an earlier attempt still completes the handshake cleanly.
+	type pendingAttempt struct {
+		ch   *scrypto.ClientHandshake
+		dcid [8]byte
+	}
+	var pending []pendingAttempt
+
 	deadline := time.Now().Add(8 * time.Second)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -225,7 +232,7 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 
 	var sc *scrypto.SessionCipher
 	buf := make([]byte, 2048)
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt := 0; attempt < 8 && sc == nil; attempt++ {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -245,37 +252,45 @@ func (c *Client) connect(ctx context.Context) (*session.Session, error) {
 		} else {
 			wireCH = mimic.WrapObfsHandshake(c.mode, c.entry.ObfsAES, chRaw)
 		}
+		pending = append(pending, pendingAttempt{ch: chState, dcid: quicDCID})
 
 		if _, err := primaryConn.WriteTo(wireCH, primary); err != nil {
 			_ = primaryConn.Close()
 			return nil, err
 		}
-		waitUntil := time.Now().Add(800 * time.Millisecond)
+
+		waitUntil := time.Now().Add(700 * time.Millisecond)
 		if waitUntil.After(deadline) {
 			waitUntil = deadline
 		}
-		_ = primaryConn.SetReadDeadline(waitUntil)
-		n, _, rerr := primaryConn.ReadFrom(buf)
-		if rerr != nil {
-			if ctx.Err() != nil {
-				_ = primaryConn.Close()
-				return nil, ctx.Err()
+		for time.Now().Before(waitUntil) && sc == nil {
+			_ = primaryConn.SetReadDeadline(waitUntil)
+			n, _, rerr := primaryConn.ReadFrom(buf)
+			if rerr != nil {
+				if ctx.Err() != nil {
+					_ = primaryConn.Close()
+					return nil, ctx.Err()
+				}
+				break // waitUntil expired -> send next retry
 			}
-			continue
-		}
-
-		var shRaw []byte
-		if c.mode == mimic.ModeQUIC {
-			shRaw, err = mimic.UnwrapQUICServerInitial(c.entry, quicDCID[:], buf[:n])
-		} else {
-			shRaw, err = mimic.UnwrapObfsHandshake(c.mode, c.entry.ObfsAES, buf[:n])
-		}
-		if err != nil {
-			continue
-		}
-		sc, _, err = chState.Finish(shRaw)
-		if err == nil {
-			break
+			// Try matching against every in-flight attempt (newest first)
+			for i := len(pending) - 1; i >= 0; i-- {
+				pa := pending[i]
+				var shRaw []byte
+				var uerr error
+				if c.mode == mimic.ModeQUIC {
+					shRaw, uerr = mimic.UnwrapQUICServerInitial(c.entry, pa.dcid[:], buf[:n])
+				} else {
+					shRaw, uerr = mimic.UnwrapObfsHandshake(c.mode, c.entry.ObfsAES, buf[:n])
+				}
+				if uerr != nil {
+					continue
+				}
+				if cipher, _, ferr := pa.ch.Finish(shRaw); ferr == nil {
+					sc = cipher
+					break
+				}
+			}
 		}
 	}
 	if sc == nil {
