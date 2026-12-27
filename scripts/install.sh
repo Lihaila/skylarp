@@ -174,12 +174,29 @@ fi
 PATHS=$((PORT_END - PORT_START + 1))
 LINK="skylarp://${PASSWORD}@${PUB_IP}:${PORT_START}?fec=1&harq=1&look=quic&paths=${PATHS}&ports=${PORT_START}:${PORT_END}&sni=${SNI}#${NODE_NAME}"
 
+# Best-effort terminal QR code for mobile scanning (iPhone / Android Skylark)
+if ! command -v qrencode >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get install -y -qq qrencode >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q qrencode >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q qrencode >/dev/null 2>&1 || true
+  fi
+fi
+
 echo ""
 echo "========================================================================"
 echo "  skylarp-server is LIVE! (UDP ${PORT_START}-${PORT_END}, ${PATHS}-path QUIC + FEC)"
 echo "========================================================================"
 echo ""
-echo "Paste this link directly into Skylark (iOS / Android / macOS / Windows / Linux):"
+if command -v qrencode >/dev/null 2>&1; then
+  echo "Scan this QR code in Skylark v1.2.0+ (iPhone / iPad / Android):"
+  echo ""
+  qrencode -t ANSIUTF8 -m 1 "$LINK" || true
+  echo ""
+fi
+echo "Or paste this link directly into Skylark (iOS / Android / macOS / Windows / Linux):"
 echo ""
 echo "  ${LINK}"
 echo ""
